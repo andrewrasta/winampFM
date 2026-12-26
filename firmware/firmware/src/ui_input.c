@@ -4,6 +4,20 @@
 /* ----------------------------------------------------------- LEDs --- */
 /* The LED picture is built off-line and copied one byte per column: clearing
  * and relighting would let the 10 kHz scan catch the dark gap and flicker. */
+#if BOARD_SMK37
+static uint8_t smk_fbank, smk_fbank_new;
+#define LED_BUF 64u
+#define LED_KEY0 32u
+#define LED_KEY(k) (LED_KEY0 + (k))
+static void led_pos_init(void) {}
+static void led_put(uint8_t *nl, uint32_t id, int on)
+{
+    if (id < LED_BUF && on)
+        nl[id] = 1;
+}
+#else
+#define LED_BUF FM1_NCOL
+#define LED_KEY(k) (14u + (k))
 static uint8_t led_pos[41];                        /* (col << 3) | row bit, 0xFF = none */
 
 UI_SMALL static void led_pos_init(void)
@@ -24,6 +38,7 @@ UI_SMALL static void led_put(uint8_t *nl, uint32_t id, int on)
     if (q != 0xFF && on)
         nl[q >> 3] |= (uint8_t)(1u << (q & 7u));
 }
+#endif
 
 static const uint8_t FAM_BTN[FAM_COUNT] = {B_HOME, B_ENV, B_LFO, B_FX, B_SCL, B_EDIT, B_GLO, B_SAVE,
                                            B_ARP, B_SEQ, B_HOME};   /* button of each page family (TRACKS: HOME) */
@@ -57,7 +72,11 @@ UI_SMALL static uint32_t keys_sounding(const track_t *t)
     uint32_t i, m = 0;
     if (is_drum(t)) {
         for (i = 0; i < DRUM_LANES; i++)
+#if BOARD_SMK37
+            if (pad_lit[i] && (int32_t)(fm1_ms - ext_quiet[i]) >= 0)
+#else
             if (pad_lit[i])
+#endif
                 m |= 1u << key_of_white(i);
         return m;
     }
@@ -223,6 +242,18 @@ UI_SMALL static uint32_t keys_notes_dim(void)
  * 1, 5, 9, 13) while a layer is held, and on the drum track (its 16 sounds, 4 x 4 as on KIT) */
 UI_SMALL static uint32_t keys_guide(void)
 {
+#if BOARD_SMK37
+    if (ui.layer == LY_PLAY) {
+        track_t *t = TSEL;
+        uint32_t len = trk_len(t), b0 = (song.playing ? t->seq_idx / 16u : ui.step_page) * 16u, m = 0, i, on;
+        for (i = 0; i < 16u; i++) {
+            if (b0 + i >= len) continue;
+            on = is_drum(t) ? dstep_mask(&t->dstep[b0 + i]) != 0u : step_on(&t->step[b0 + i]);
+            if (on) m |= 1u << key_of_white(i);
+        }
+        return m;
+    }
+#endif
     if (ui.layer == LY_PLAY && !is_drum(TSEL))
         return 0u;
     return 1u << key_of_white(0) | 1u << key_of_white(4) | 1u << key_of_white(8) | 1u << key_of_white(12);
@@ -244,7 +275,7 @@ UI_SMALL static uint32_t lights_keys_mask(void)
 
 UI_SMALL static void ui_leds(void)
 {
-    uint8_t nl[FM1_NCOL] = {0}, dl[FM1_NCOL] = {0}, bl[FM1_NCOL] = {0};
+    uint8_t nl[LED_BUF] = {0}, dl[LED_BUF] = {0}, bl[LED_BUF] = {0};
     uint32_t k, c, keys, guide, back, back_tail;
     static uint8_t ready;
     if (!ready) {
@@ -255,6 +286,7 @@ UI_SMALL static void ui_leds(void)
             ly_lock == LY_PLAY || ((fm1_ms / 300u) & 1u) != 0u || (fm1_in.buttons & ly_bit[ly_lock % LY_COUNT]) != 0u);   /* locked: blinks */
     led_put(nl, panel.btn[B_PLAY], play_led() || (song.playing && !song.rec && ft_on) ||
                                       (ci_on && ci_u % BEAT_U < BEAT_U / 4u));   /* (the count-in's beats) */
+#if !BOARD_SMK37
     {   /* the loop runs: a light hops FX .. GLO with every note the selected hero plays (the steps of its coloured bar); silent, a dim pulse on the beat; all of it fades */
         static const uint8_t CHASE[6] = {B_FX, B_SCL, B_ENV, B_LFO, B_EDIT, B_GLO};
         static uint32_t pt[6], seen, pbeat = 0xFFFFFFFFu;
@@ -271,6 +303,7 @@ UI_SMALL static void ui_leds(void)
             }
         }
     }
+#endif
     if (ui.menu == 9) led_put(nl, panel.btn[B_SCL], 1);                         /* the sound select: SEL (copy) is lit */   /* the song select: PLAY and SEL are lit, either one starts the tape */
     led_put(nl, panel.btn[B_REC], song.rec != 0u || ft_on || (rec_wait && ((fm1_ms / 125u) & 1u)) ||
                                      (ui.hold_kind == 1u && ((fm1_ms / 60u) & 1u)));   /* blinks: armed; fast: clearing */
@@ -368,6 +401,7 @@ UI_SMALL static void ui_leds(void)
                 if (age < 900u && fx[dk] < 6u) fx[dk] = (uint8_t)(6u * (900u - age) / 900u);                              /* the puddle stays where it fell */
             }
         }
+#if !BOARD_SMK37
         {   /* the buttons above join in: each one takes the level of the key under it (the loop's chase keeps the larger) */
             static const uint8_t CH[6] = {B_FX, B_SCL, B_ENV, B_LFO, B_EDIT, B_GLO};
             uint32_t bn, cm = 0;
@@ -386,25 +420,71 @@ UI_SMALL static void ui_leds(void)
                 tl = 1u + (life - e) * (life - e) * 15u / (life * life);
             fm1_led_lv[14u + k] = (uint8_t)(tl > fx[k] ? tl : fx[k]);
         }
+#else
+        (void)fx; (void)life; (void)gone; (void)now; (void)tail_ms;
+#endif
         prev_keys = keys;
         back_tail = 0;
     }
     guide = (keys_guide() | keys_notes_dim() | back_tail) & ~keys;
     back = lights_keys_mask() & ~keys & ~guide;
     for (k = 0; k < 27u; k++) {
-        led_put(nl, 14u + k, (int)((keys >> k) & 1u));
-        led_put(dl, 14u + k, (int)((guide >> k) & 1u));
-        led_put(bl, 14u + k, (int)((back >> k) & 1u));
+        led_put(nl, LED_KEY(k), (int)((keys >> k) & 1u));
+        led_put(dl, LED_KEY(k), (int)((guide >> k) & 1u));
+        led_put(bl, LED_KEY(k), (int)((back >> k) & 1u));
     }
     if (lights_lvl)                                /* menu LIGHTS: every button glows, the lit ones stay full */
         for (k = 0; k < NB; k++)
             led_put(bl, panel.btn[k], 1);
+#if BOARD_SMK37
+    for (c = 0; c < SMK_NLED; c++)
+        fm1_led[c] = nl[c];
+    smk_pad_piano = (uint8_t)(ui.layer == LY_SCALE);
+    smk_pad_grid = (uint8_t)(ui.layer == LY_FX || ui.layer == LY_STEP || ui.layer == LY_MIX || ui.layer == LY_SONG);
+    fm1_led[SMK_BTN_FADER_BANK] = smk_fbank != 0u;
+    fm1_led[SMK_BTN_KNOB_BANK] = ui.menu != 0u;
+    if (!is_drum(TSEL) && TSEL->p[P_AMODE])
+        fm1_led[panel.btn[B_ARP]] = 1;
+    {
+        uint32_t tc = TE_COL[song.sel % NTRK];
+        uint8_t col[3] = {
+            (uint8_t)(((tc >> 11) << 3) | (tc >> 13)),
+            (uint8_t)((((tc >> 5) & 0x3Fu) << 2) | ((tc >> 9) & 3u)),
+            (uint8_t)(((tc & 0x1Fu) << 3) | ((tc >> 2) & 7u)),
+        };
+        if (ui.layer == LY_SCALE) {
+            uint32_t sk = scale_keys(0), rk = scale_keys(1);
+            for (c = 0; c < 16u; c++) {
+                int32_t n = SMK_PIANO_NOTE[c];
+                if (n < 0) padled_set(c, 0, 0, 0);
+                else if ((fm1_in.notes >> n) & 1u) padled_set(c, 90, 90, 90);
+                else if ((rk >> n) & 1u) padled_set(c, 0, 90, 0);
+                else if ((sk >> n) & 1u) padled_set(c, 0, 30, 0);
+                else padled_set(c, 6, 6, 6);
+            }
+        } else if (ui.layer == LY_PLAY) {
+            uint32_t nt = fm1_in.notes | (is_drum(TSEL) || lights_notes ? keys_sounding(TSEL) : 0u), g = keys_guide();
+            uint32_t head = song.playing ? TSEL->seq_idx % 16u : 16u, sh;
+            for (c = 0; c < 16u; c++) {
+                sh = c == head || ((nt >> key_of_white(SMK_WHITE_OF_PAD(c))) & 1u) ? 1u : ((g >> key_of_white(c)) & 1u) ? 3u : 8u;
+                padled_set(c, (uint8_t)(col[0] >> sh), (uint8_t)(col[1] >> sh), (uint8_t)(col[2] >> sh));
+            }
+        } else {
+            for (c = 0; c < 16u; c++) {
+                uint32_t id = LED_KEY(key_of_white(c)), sh = nl[id] ? 1u : dl[id] ? 3u : 0u;
+                if (sh) padled_set(SMK_PAD_OF_WHITE(c), (uint8_t)(col[0] >> sh), (uint8_t)(col[1] >> sh), (uint8_t)(col[2] >> sh));
+                else padled_set(SMK_PAD_OF_WHITE(c), 0, 0, 0);
+            }
+        }
+    }
+#else
     for (c = 0; c < FM1_NCOL; c++) {
         fm1_led[c] = nl[c];
         fm1_led_dim[c] = dl[c];
         fm1_led_bg[c] = (uint8_t)(bl[c] & ~nl[c]);
     }
     fm1_led_bg_ns = LIGHTS_NS[lights_lvl % LIGHTS_N];
+#endif
 }
 
 /* ---------------------------------------------------------- input --- */
@@ -1301,7 +1381,38 @@ UI_SMALL static void remote_poll(void)
 UI_SMALL static void ui_input(void)
 {
     uint32_t pressed = fm1_input_edges(0), notes = fm1_input_note_edges(), now = fm1_ticks(), id, b, k;
+#if BOARD_SMK37
+    if (pressed & (1u << SMK_BTN_LEFT | 1u << SMK_BTN_RIGHT)) {
+        int32_t d = (pressed >> SMK_BTN_RIGHT) & 1u ? 1 : -1;
+        if (ui.layer == LY_STEP) {
+            uint32_t pages = (trk_len(TSEL) + 15u) / 16u;
+            ui.step_page = (uint8_t)((ui.step_page + pages + (uint32_t)d) % (pages ? pages : 1u));
+        } else if (!ui.menu) {
+#if FELUCCA_ARRANGER
+            if (on_drum_page())
+                drum_page = (uint8_t)((drum_page + 2u + (uint32_t)d) % 2u);
+            else if (!on_song_page())
+#endif
+            {
+                ui.page = (uint8_t)((ui.page + NPAGES + (uint32_t)d) % NPAGES);
+                ui.home = 0;
+                page_entered();
+            }
+        }
+        ui.force = 1;
+    }
+    if (pressed & 1u << SMK_BTN_FADER_BANK) {
+        static const char *const FB[4] = {"A  LEVEL", "B  PAN", "C  REV", "D  DLY"};
+        smk_fbank = (uint8_t)((smk_fbank + 1u) % 4u);
+        smk_fbank_new = 1;
+        ui_say("FADER BANK ", FB[smk_fbank]);
+    }
+#endif
     uint32_t home = btn_hold(&ui.home_t0, B_HOME, now, 1);
+#if BOARD_SMK37
+    if (pressed & 1u << SMK_BTN_KNOB_BANK)
+        home = BT_HOLD;
+#endif
     int32_t s;
     int layered;
     {   /* hold PLAY (0.7 s): the sound select. The press had already toggled the transport: a loop that was not playing is stopped again */
@@ -1449,7 +1560,7 @@ UI_SMALL static void ui_input(void)
         if (ev)
             ui.force = 1;
     }
-    for (id = 0; id < 14u; id++) {
+    for (id = 0; id < FM1_NBTN; id++) {
         if (!((pressed >> id) & 1u))
             continue;
         b = panel_btn_of(id);

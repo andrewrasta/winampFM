@@ -114,6 +114,10 @@ UI_SMALL static int ed_smp_erase(uint32_t k, uint32_t all)  /* header sector, or
 {
     uint32_t i, took;
     int rc = 0;
+#if BOARD_SMK37
+    if (!SMP_USER_HAS(k))
+        return -8;
+#endif
     usr_nz[k] = 0;
     for (i = 0; i < 16u; i++)
         usr_zone[k][i].n = 0;                     /* a sounding voice ends instead of reading 0xFF */

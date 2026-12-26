@@ -2139,6 +2139,16 @@ static uint32_t key_lvl(void)
     uint32_t b = fm1_in.buttons;
     return (b & dyn_bit[0]) ? LV_GHOST : (b & dyn_bit[1]) ? LV_HARD : LV_NORM;
 }
+#if BOARD_SMK37
+static uint32_t key_vel(uint32_t k) { return fm1_in.key_vel[SMK_KEY_F3 + k] ? fm1_in.key_vel[SMK_KEY_F3 + k] : 100u; }
+static uint32_t smk_vel_lvl(uint32_t v)
+{
+    if (fm1_in.buttons & (dyn_bit[0] | dyn_bit[1]))
+        return key_lvl();
+    return vel_lvl(v);
+}
+static uint32_t key_lvl_of(uint32_t k) { return smk_vel_lvl(key_vel(k)); }
+#endif
 
 /* CHORD+: the modifiers held (the black keys down in chord mode) */
 static uint32_t chord_mods(void)
@@ -2286,7 +2296,11 @@ static void key_down(uint32_t k)
         return;
     }
     if (is_drum(t)) {                                 /* the drum track: the key's lane */
+#if BOARD_SMK37
+        uint32_t lane = lane_of_key(k), lvl = key_lvl_of(k);
+#else
         uint32_t lane = lane_of_key(k), lvl = key_lvl();
+#endif
         kb_nt[k][0] = (uint8_t)lane;
         kb_n[k] = 1;
         if (layer == LY_ROLL) {
@@ -2331,9 +2345,18 @@ static void key_down(uint32_t k)
             in_chord = kb_n[k] > 1u ? kb_nt[k] : 0;
             in_chord_n = kb_n[k];
             in_chord_i = i;
+#if BOARD_SMK37
+            {
+                uint32_t kv = key_vel(k);
+                input_on(t, kb_nt[k][i], kv);
+                in_chord = 0;
+                midi_out_note(mc, (uint32_t)kb_nt[k][i], kv & 0x7Fu);
+            }
+#else
             input_on(t, kb_nt[k][i], 100);
             in_chord = 0;
             midi_out_note(mc, (uint32_t)kb_nt[k][i], 100u);
+#endif
         }
         in_key = 0;
         /* the pen of the SEQ layer: the keys down now (a chord), else this note */
@@ -2428,10 +2451,96 @@ static void audition_block(void)
             trk_note_on(TDRUM, LANE_NOTE[l], lvl_vel((lv >> (2u * l)) & 3u, 100));
 }
 
+#if BOARD_SMK37
+static uint8_t ext_n[FM1_NKEY], ext_nt[FM1_NKEY][4], ext_trk[FM1_NKEY];
+static const int8_t EXT_LANE[FM1_NKEY] = {0, 0, 2, 2, 4, [32] = 15, [33] = 5, [34] = 5, [35] = 11, [36] = 12};
+static uint32_t ext_quiet[16];
+static int16_t smk_bend_last;
+static uint8_t smk_modw_last;
+static void smk_wheels_midi_block(void)
+{
+    uint32_t mc = trk_midi_ch(song.sel % NTRK);
+    int16_t b = perf_bend14;
+    uint8_t m = perf_modw;
+    if (b != smk_bend_last) {
+        smk_bend_last = b;
+        if (mc <= 15u) {
+            uint32_t u = (uint32_t)((int32_t)b + 8192);
+            if (u > 16383u) u = 16383u;
+            midi_out_event(0x0Eu | (0xE0u | mc) << 8 | (u & 0x7Fu) << 16 | ((u >> 7) & 0x7Fu) << 24);
+        }
+    }
+    if (m != smk_modw_last) {
+        smk_modw_last = m;
+        if (mc <= 15u)
+            midi_out_event(0x0Bu | (0xB0u | mc) << 8 | 1u << 16 | (m & 0x7Fu) << 24);
+    }
+}
+static void ext_keys_block(void)
+{
+    int32_t e;
+    while ((e = smk_extkey_take()) >= 0) {
+        uint32_t k = (uint32_t)e >> 8, v = (uint32_t)e & 0x7Fu, sel = song.sel % NTRK, mc, i;
+        track_t *t = &trk[sel];
+        if (k >= FM1_NKEY) continue;
+        if (!v) {
+            if (ext_n[k] == 0x80u) {
+                uint32_t lane = ext_nt[k][0] & 15u;
+                if (ft_on && ft_trk == TRK_DRUM) ft_note_off(lane);
+                mc = trk_midi_ch(TRK_DRUM);
+                midi_out_event(0x08u | (0x80u | mc) << 8 | (uint32_t)LANE_NOTE[lane] << 16);
+                ext_n[k] = 0;
+            } else if (ext_n[k]) {
+                uint32_t ti = ext_trk[k] % NTRK;
+                t = &trk[ti];
+                mc = trk_midi_ch(ti);
+                for (i = 0; i < ext_n[k]; i++) {
+                    uint32_t n = ext_nt[k][i];
+                    input_off(t, n);
+                    midi_out_event(0x08u | (0x80u | mc) << 8 | n << 16);
+                }
+                ext_n[k] = 0;
+            }
+            continue;
+        }
+        if (layer_now() != LY_PLAY || ext_n[k]) continue;
+        if (is_drum(t)) {
+            uint32_t lane = (uint32_t)EXT_LANE[k] & 15u, lvl = smk_vel_lvl(v);
+            ext_nt[k][0] = (uint8_t)lane;
+            ext_n[k] = 0x80u;
+            ext_quiet[lane] = fm1_ms + 600u;
+            drum_input(lane, lvl, 0, 1);
+            mc = trk_midi_ch(TRK_DRUM);
+            midi_out_event(0x09u | (0x90u | mc) << 8 | (uint32_t)LANE_NOTE[lane] << 16 | lvl_vel(lvl, 100) << 24);
+            continue;
+        }
+        {
+            uint32_t n = kb_map(t, (uint32_t)((int32_t)k - (int32_t)SMK_KEY_F3));
+            if (n == KB_SILENT) continue;
+            ext_trk[k] = (uint8_t)sel;
+            if (t->p[P_CHORD]) {
+                ext_n[k] = (uint8_t)chord_notes(t, n, ext_nt[k]);
+            } else {
+                ext_nt[k][0] = (uint8_t)n;
+                ext_n[k] = 1;
+            }
+            mc = trk_midi_ch(sel);
+            for (i = 0; i < ext_n[k]; i++) {
+                input_on(t, ext_nt[k][i], v);
+                midi_out_event(0x09u | (0x90u | mc) << 8 | (uint32_t)ext_nt[k][i] << 16 | (v & 0x7Fu) << 24);
+            }
+        }
+    }
+}
+#endif
 static void keyboard_block(void)
 {
     uint32_t cur = fm1_in.notes, ch = cur ^ kb_prev, k, r;
     audition_block();
+#if BOARD_SMK37
+    ext_keys_block();
+    smk_wheels_midi_block();
+#endif
     /* (2.7: MUTE mode stays when EDIT is let go, until a black key again: the mutes at hand, live; 2.6 went back to
      * erasing) */
     if (!(layer_buttons() & ly_bit[LY_ROLL]))         /* ARP up (and not locked): the rolls end (the keys stay silent) */

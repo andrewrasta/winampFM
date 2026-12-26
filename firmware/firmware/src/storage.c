@@ -52,6 +52,114 @@ static uint32_t st_crc32(const void *p, uint32_t n)   /* zlib CRC-32, 4 bits per
     return ~c;
 }
 
+#if BOARD_SMK37
+/* SMK-37 safe VM store (0x9D000..0xBAFFF):
+ *   0x9D000..0xA4FFF  OBJ_PROJECT0..3 (4 x 2 sectors)
+ *   0xA5000..0xA8FFF  OBJ_UPRESET0..1 (2 x 2 sectors)
+ *   0xA9000..0xAAFFF  OBJ_AUTOSAVE    (2 sectors)
+ *   0xAB000..0xACFFF  OBJ_FM6BANK     (2 sectors)
+ *   0xAD000..0xAEFFF  OBJ_SETTINGS    (2 sectors)
+ *   0xAF000           ST_OWNER_OFF    ("SMK37DATAWINAMP") */
+#define ST_SMK_BASE 0x9D000u
+#define ST_SMK_BASE_N 9u
+#define ST_SMK_SECTORS (2u * ST_SMK_BASE_N)
+#define ST_OWNER_OFF (ST_SMK_BASE + ST_SMK_SECTORS * ST_SECTOR)
+_Static_assert(ST_OWNER_OFF == 0xAF000u, "SMK store: owner tag at 0xAF000");
+UI_SMALL static uint32_t st_sector(uint32_t obj, uint32_t copy)
+{
+    uint32_t c = copy & 1u;
+    if (obj == OBJ_SETTINGS)
+        return ST_SMK_BASE + (8u * 2u + c) * ST_SECTOR;
+    if (obj == OBJ_FM6BANK)
+        return ST_SMK_BASE + (7u * 2u + c) * ST_SECTOR;
+    if (obj == OBJ_AUTOSAVE)
+        return ST_SMK_BASE + (6u * 2u + c) * ST_SECTOR;
+    if (obj >= OBJ_UPRESET0 && obj < OBJ_AUTOSAVE)
+        return ST_SMK_BASE + ((4u + obj - OBJ_UPRESET0) * 2u + c) * ST_SECTOR;
+    return ST_SMK_BASE + ((obj - OBJ_PROJECT0) * 2u + c) * ST_SECTOR;
+}
+#ifndef FELUCCA_DATA_FAMILY
+#define FELUCCA_DATA_FAMILY "WINAMP"
+#endif
+#ifndef FELUCCA_DATA_UNTAGGED_OK
+#define FELUCCA_DATA_UNTAGGED_OK 0
+#endif
+static uint8_t st_owner_cleared;
+static void st_owner_check(void)
+{
+    static const char FAM[] = FELUCCA_DATA_FAMILY;
+    uint8_t tag[16], want[16];
+    uint32_t i, erased = 1, ours = 1, s;
+    for (i = 0; i < 16u; i++)
+        want[i] = i < 9u ? (uint8_t)"SMK37DATA"[i] : i - 9u < sizeof FAM - 1u ? (uint8_t)FAM[i - 9u] : 0u;
+    if (st_read(ST_OWNER_OFF, tag, 16))
+        return;
+    for (i = 0; i < 16u; i++) {
+        erased &= tag[i] == 0xFFu;
+        ours &= tag[i] == want[i];
+    }
+    if (ours)
+        return;
+    if (!erased || !FELUCCA_DATA_UNTAGGED_OK) {
+        for (s = 0; s < ST_SMK_SECTORS; s++)
+            st_erase(ST_SMK_BASE + s * ST_SECTOR);
+        st_owner_cleared = 1;
+    }
+    st_erase(ST_OWNER_OFF);
+    st_prog(ST_OWNER_OFF, want, 16);
+}
+static int st_stock_tagged(void)
+{
+    static const uint8_t TAG[8] = {'u', 's', 'r', 'd', 'a', 't', 'a', 0};
+    uint8_t t[8];
+    uint32_t i;
+    if (st_read(FL_STOCKTAG_OFF, t, 8))
+        return 0;
+    for (i = 0; i < 8u; i++)
+        if (t[i] != TAG[i])
+            return 0;
+    return 1;
+}
+static int st_stock_intact(void)
+{
+    static const uint32_t PRESET[2] = {0xC3000u, 0xD7000u}, SLOT[2] = {0xC2000u, 0xD6000u};
+    uint8_t b[9];
+    uint32_t k, i;
+    if (!st_stock_tagged() || st_read(FL_SMP_LO, b, 2) || b[0] != 0xA3u || b[1] != 0x3Au)
+        return 0;
+    for (k = 0; k < 2u; k++) {
+        if (st_read(SLOT[k], b, 4) ||
+            (b[0] == 'F' && b[1] == 'S' && b[2] == 'M' && b[3] == 'P') ||
+            (b[0] == 'F' && b[1] == 'E' && b[2] == 'L' && b[3] == 'U'))
+            return 0;
+    }
+    for (k = 0; k < 2u; k++) {
+        if (st_read(PRESET[k], b, 9) || (b[0] == 'F' && b[1] == 'E' && b[2] == 'L' && b[3] == 'U'))
+            return 0;
+        for (i = 5; i < 9u; i++)
+            if (b[i] & 0x80u)
+                return 0;
+    }
+    return 1;
+}
+static int st_stock_release(void)
+{
+    if (!st_stock_tagged())
+        return 0;
+    st_erase(FL_STOCKTAG_LO);
+    return 1;
+}
+static void st_stock_touch(uint32_t off)
+{
+    if (off >= FL_SMP_LO && off < FL_SMP_HI)
+        st_stock_release();
+}
+static void st_stock_boot(void)
+{
+    if (st_stock_tagged() && !st_stock_intact())
+        st_stock_release();
+}
+#else
 UI_SMALL static uint32_t st_sector(uint32_t obj, uint32_t copy)  /* flash offset of copy A (0) / B (1) */
 {
     if (obj == OBJ_SETTINGS)
@@ -64,6 +172,7 @@ UI_SMALL static uint32_t st_sector(uint32_t obj, uint32_t copy)  /* flash offset
         return 0xDC000u + (obj - OBJ_UPRESET0) * 2u * ST_SECTOR + copy * ST_SECTOR;
     return 0x97000u + (obj - OBJ_PROJECT0) * 2u * ST_SECTOR + copy * ST_SECTOR;
 }
+#endif
 
 #include "scratch.h"                          /* sloop-lab: the payload buffer is the main loop's shared scratch */
 #define st_buf (main_scratch.st)

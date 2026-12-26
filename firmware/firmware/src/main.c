@@ -231,20 +231,88 @@ static void boot_keys(void)
             if (T == (int32_t)WFM_JINGLE[i].on) trk_note_on(&trk[0], WFM_JINGLE[i].note, 100);
             if (T == (int32_t)WFM_JINGLE[i].off) trk_note_off(&trk[0], WFM_JINGLE[i].note);
         }
+#if !BOARD_SMK37
         for (i = 0; i + 14 < (int32_t)FM1_NKEY; i++)
             fm1_led_lv[14 + i] = (uint8_t)(T < 2430 ? boot_lv(T - (i / 3) * 270, 90, 0, 420) : boot_lv(T - 2430, 160, 120, 600));
         for (i = 0; i < 14; i++)
             fm1_led_lv[i] = (uint8_t)(T < 2430 ? 0u : boot_lv(T - 2430, 160, 120, 600));
+#endif
         fm1_wdt_feed();
         fm1_delay_ms(10);
     }
+#if !BOARD_SMK37
     for (i = 0; i < (int32_t)FM1_NKEY; i++)
         fm1_led_lv[i] = 0;
+#endif
     fm1_irq_off();
     trk[0] = boot_trk;                                  /* the track as it was (its voices are idle again) */
     for (i = 0; i < (int32_t)G_COUNT; i++) song.g[i] = gs[i];
     fm1_irq_on();
 }
+
+#if BOARD_SMK37
+static void smk_faders(void)
+{
+    static uint8_t last[4], primed;
+    uint32_t i;
+    if (smk_fbank_new) {
+        primed = 0;
+        smk_fbank_new = 0;
+    }
+    if (fm1_in.frames < 300u) return;
+    for (i = 0; i < 4u; i++) {
+        uint32_t raw = fm1_in.fader[i], v = raw > 1023u ? 127u : raw * 127u / 1023u;
+        int16_t *pv;
+        if (!primed) {
+            last[i] = (uint8_t)v;
+            continue;
+        }
+        if (v == last[i]) continue;
+        last[i] = (uint8_t)v;
+        switch (smk_fbank) {
+        case 1: trk[i].p[P_PAN] = (int16_t)clamp((int32_t)v - 64, -64, 63); break;
+        case 2: pv = i == TRK_DRUM ? &song.g[G_DRREV] : &trk[i].p[P_REV]; *pv = (int16_t)v; break;
+        case 3: if (i != TRK_DRUM) { trk[i].p[P_DLY] = (int16_t)v; } break;
+        default: pv = i == TRK_DRUM ? &song.g[G_DRLVL] : &trk[i].p[P_LEVEL]; *pv = (int16_t)v; break;
+        }
+        ui.force = 1;
+    }
+    primed = 1;
+}
+static void smk_wheels(void)
+{
+    enum { DEAD = 12, SPAN0 = 80, MOD_LO = 485, MOD_HI = 615 };
+    static int32_t pc, plo, phi, mlo, mhi, rest;
+    int32_t p = fm1_in.wheel[0], m = fm1_in.wheel[1], d, b, b14, mw, range;
+    if (fm1_in.frames < 300u) return;
+    if (!pc) {
+        pc = p; plo = p - SPAN0; phi = p + SPAN0;
+        mlo = m < MOD_LO ? m : MOD_LO; mhi = m > MOD_HI ? m : MOD_HI;
+    }
+    if (p < plo) plo = p;
+    if (p > phi) phi = p;
+    if (m < mlo) mlo = m;
+    if (m > mhi) mhi = m;
+    d = p - pc;
+    if (d > -DEAD && d < DEAD) {
+        b = b14 = 0;
+        if (++rest > 200) { pc += d > 0 ? 1 : d < 0 ? -1 : 0; rest = 0; }
+    } else {
+        rest = 0;
+        range = 2 * 4096;
+        b = d > 0 ? (d - DEAD) * range / (phi - pc - DEAD > 1 ? phi - pc - DEAD : 1)
+                  : (d + DEAD) * range / (pc - plo - DEAD > 1 ? pc - plo - DEAD : 1);
+        b = clamp(b, -range, range);
+        b14 = d > 0 ? (d - DEAD) * 8191 / (phi - pc - DEAD > 1 ? phi - pc - DEAD : 1)
+                    : (d + DEAD) * 8192 / (pc - plo - DEAD > 1 ? pc - plo - DEAD : 1);
+        b14 = clamp(b14, -8192, 8191);
+    }
+    mw = mhi - m <= DEAD ? 0 : (mhi - m - DEAD) * 127 / (mhi - mlo - DEAD > 1 ? mhi - mlo - DEAD : 1);
+    perf_bend = b;
+    perf_bend14 = (int16_t)b14;
+    perf_modw = (uint8_t)clamp(mw, 0, 127);
+}
+#endif
 
 UI_SMALL static void fm1_main(void)
 {
@@ -273,6 +341,10 @@ UI_SMALL static void fm1_main(void)
     felucca_dbg.prev_rst = fm1_boot.p3_rst;
     fm1_input_init();
     fm1_adc_init();
+#if BOARD_SMK37 && FELUCCA_FLASH
+    if (flash_ok)
+        smk_trim_load(fm1_xip_ptr(SMK_TRIM_FLASH));
+#endif
     panel_init();
     felucca_init();
     cpu1_boot();                                        /* the second core: at power-on, before the audio and the
@@ -394,6 +466,11 @@ UI_SMALL static void fm1_main(void)
         ui_input();
         felucca_dbg.stage = 2;
         ui_leds();
+#if BOARD_SMK37
+        smk_faders();
+        smk_wheels();
+        padled_flush();
+#endif
         ui_draw();
         felucca_dbg.stage = 8;
         autosave_tick();                                /* the working project into flash, when quiet */

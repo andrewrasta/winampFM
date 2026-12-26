@@ -12,6 +12,12 @@
  * declicks it); one of the part's own is restarted in place. Extra UNISON
  * voices only start when there is room. The drum track has its own voices (drums.c). */
 static uint32_t vage;                                   /* voice ages: one clock for every part */
+#if BOARD_SMK37
+static volatile int32_t perf_bend;
+static volatile int16_t perf_bend14;
+static volatile uint8_t perf_modw;
+static uint32_t perf_vph;
+#endif
 /* engines that play recorded material (a position, not a phase): no phases kept or spread */
 #if FELUCCA_SLICE
 static int eng_sampled(const engine_t *e) { return e == &ENG_SAMPLE || e == &ENG_SLICE; }
@@ -802,6 +808,15 @@ static uint32_t track_render(track_t *t, int32_t *out, uint32_t n)
     t->bend_s = (int16_t)(t->bend_s + ((t->bend - t->bend_s) >> 2) + (t->bend > t->bend_s) - (t->bend < t->bend_s));
     bendq = ((int32_t)t->bend_s * clamp(song.g[G_BEND], 1, 12)) >> 1;   /* MIDI pitch bend (2.6): 1/4096 semitone,
                                                                          * gliding (a quarter of the way a block) */
+#if BOARD_SMK37
+    if (t == TSEL) {
+        int32_t tri = (int32_t)((perf_vph >> 15) & 0xFFFFu) - 0x8000;
+        if (perf_vph & 0x80000000u)
+            tri = -tri;
+        perf_vph += 19088743u;
+        bendq += perf_bend + ((tri * (int32_t)perf_modw) >> 10);
+    }
+#endif
     if (e->block)                                       /* the engine's per-part work (DRAWBAR: bars, rotor) */
         e->block(t);
     for (i = 0; i < NVOICE; i++) {
